@@ -1,0 +1,5 @@
+1700000000100 [GNSS] lat: 37.421998 lon: -122.084000 hMSL: 12.4 (m) velocity: 1.2
+1700000000200 [GNSS] lat: 37.422100 lon: -122.083900 hMSL: 12.8 (m) velocity: 1.5
+1700000000300 [GNSS] lat: 37.422250 lon: -122.083700 hMSL: 13.1 (m) velocity: 1.7
+1700000000400 [GNSS] GNSS shutdown
+1700000000500 cpu_of_threads: 3.0, 2.5, 1.0, 0.0
