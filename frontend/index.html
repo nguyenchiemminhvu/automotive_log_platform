@@ -1,1 +1,21 @@
-<!doctype html><html lang="en"><head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width, initial-scale=1.0"/><title>Automotive Log Workbench</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Tracebay · Automotive log analysis</title>
+</head>
+<body style="margin:0">
+  <div id="root"></div>
+  <button type="button" id="show-license" aria-haspopup="dialog" aria-controls="project-license">MIT License</button>
+  <dialog id="project-license" class="modal" aria-label="MIT License">
+    <div class="modal-head">
+      <span>Tracebay</span>
+      <form method="dialog"><button class="btn btn-xs" autofocus>Close</button></form>
+    </div>
+    <pre></pre>
+  </dialog>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

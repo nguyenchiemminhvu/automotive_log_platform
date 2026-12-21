@@ -5,17 +5,18 @@ services:
       dockerfile: Dockerfile.backend
     environment:
       DATA_DIR: /data
-      RETENTION_DAYS: 7
-      CORS_ORIGINS: http://localhost:8080
+      RETENTION_DAYS: 14
+      CORS_ORIGINS: http://localhost:8888,http://127.0.0.1:8888
     volumes:
       - ./data:/data
     restart: unless-stopped
+
   web:
     build:
       context: .
       dockerfile: Dockerfile.frontend
     ports:
-      - "8080:80"
+      - "8888:80"
     depends_on:
       - api
     restart: unless-stopped

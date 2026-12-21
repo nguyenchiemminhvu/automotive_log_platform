@@ -1,106 +1,253 @@
-import { useEffect, useRef } from 'react';
-import * as L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { api } from './api'
+import { CopyLogs, copyShortcut } from './CopyLogs'
+import * as L from 'leaflet'
+import { RotateCcw } from 'lucide-react'
+import { formatPinAnchor, PinOverlay, type PinDraft, type PlacedPin } from './chartPins'
+import { RoutePlayback, type RouteProps } from './RoutePlayback'
+import { geoFixes, numeric, seconds } from './plotOptions'
+import type { FlatRow } from './types'
+import 'leaflet/dist/leaflet.css'
 
-export type GeoPoint = {
-  id: number;
-  line_no: number;
-  lat: number;
-  lon: number;
-  altitude: number | null;
-  timestamp: string | number | null;
-};
-
-type Props = { points: GeoPoint[] };
-
-function escapeHtml(value: unknown): string {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function telemetry(row: FlatRow) {
+  return [row.speed_mps != null && `${Number(row.speed_mps).toFixed(2)} m/s`,
+    row.heading_deg != null && `Course ${Number(row.heading_deg).toFixed(2)}°`,
+    row.satellites_used != null && `${row.satellites_used} satellites used`,
+    row.h_acc_m != null && `Horizontal accuracy ${Number(row.h_acc_m).toFixed(2)} m`,
+    row.pdop != null && `PDOP ${row.pdop}`, row.hdop != null && `HDOP ${row.hdop}`,
+  ].filter(Boolean).join(' · ')
 }
 
-export default function GeoMap({ points }: Props) {
-  const elementRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerRef = useRef<L.LayerGroup | null>(null);
+export default function GeoMap({ profileId, unit, rows, fields, cursor, onCursor, onBookmark, pinController }: RouteProps) {
+  const epochs = unit !== 'log'
+  const label = unit === 'sample' ? 'Sample' : unit === 'epoch' ? 'Epoch' : 'Line'
+  const host = useRef<HTMLDivElement>(null)
+  const fit = useRef<() => void>()
+  const seek = useRef<(index: number) => void>()
+  const [index, setIndex] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const highlight = useRef<(time: number | null) => void>()
+  const emitCursor = useRef(onCursor)
+  const bookmark = useRef(onBookmark)
+  const [tileError, setTileError] = useState(false)
+  const [popup, setPopup] = useState<HTMLElement | null>(null)
+  const [placedPins, setPlacedPins] = useState<PlacedPin[]>([])
+  const [stageSize, setStageSize] = useState<[number, number]>([0, 0])
+  const [draft, setDraft] = useState<PinDraft | null>(null)
+  const pinCtrlRef = useRef(pinController)
+  pinCtrlRef.current = pinController
+  const mapPins = useMemo(
+    () => (pinController ? pinController.pins.filter(b => b.pin?.plot === 'map') : []),
+    [pinController],
+  )
+  const mapPinsRef = useRef(mapPins)
+  mapPinsRef.current = mapPins
+  const paintPinsRef = useRef<() => void>()
+  const points = useMemo(() => Array.from(geoFixes(rows, fields), ({ row, lat, lon, unwrappedLon, alt }) => ({
+    position: L.latLng(lat, unwrappedLon), lon, alt, time: numeric(row.time), line: numeric(row.line),
+    recordId: Number(row['@id']), row,
+  })), [rows, fields])
+  const last = points.length - 1
+  const current = points[index] ?? points[0]
 
-  useEffect(() => {
-    if (!elementRef.current || mapRef.current) return;
-
-    const map = L.map(elementRef.current, {
-      zoomControl: true,
-      scrollWheelZoom: true,
-      preferCanvas: true,
-    }).setView([0, 0], 2);
-
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  // Refresh event handlers without rebuilding Leaflet or resetting playback on cursor updates.
+  useLayoutEffect(() => { emitCursor.current = onCursor }, [onCursor])
+  useLayoutEffect(() => { bookmark.current = onBookmark }, [onBookmark])
+  useLayoutEffect(() => {
+    setPlaying(false)
+    setIndex(0)
+    const element = host.current
+    if (!element || !points.length) return
+    const map = L.map(element)
+    map.on('popupclose', () => setPopup(null))
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    }).addTo(map);
+    }).on('loading', () => setTileError(false)).on('tileerror', () => setTileError(true)).addTo(map)
+    L.control.scale({ imperial: false }).addTo(map)
 
-    mapRef.current = map;
-    layerRef.current = L.layerGroup().addTo(map);
-    window.requestAnimationFrame(() => map.invalidateSize());
+    const positions = points.map(p => p.position)
+    const bounds = L.latLngBounds(positions)
+    fit.current = () => {
+      map.closePopup()
+      if (positions.length === 1) map.setView(positions[0], 16)
+      else map.fitBounds(bounds, { padding: [28, 28], maxZoom: 19 })
+    }
+    function paintPins() {
+      if (!element) return
+      const w = element.clientWidth, h = element.clientHeight
+      if (!w || !h || map.getZoom() == null) return
+      setStageSize(prev => (prev[0] === w && prev[1] === h ? prev : [w, h]))
+      const list = mapPinsRef.current
+      if (!list.length) {
+        setPlacedPins(prev => (prev.length ? [] : prev))
+        return
+      }
+      const next: PlacedPin[] = []
+      list.forEach((b, idx) => {
+        if (!b.pin) return
+        const pt = map.latLngToContainerPoint([b.pin.x, b.pin.y])
+        if (pt.x < 0 || pt.y < 0 || pt.x > w || pt.y > h) return
+        const meta = b.time_val != null ? seconds(b.time_val).slice(11, -1) : `${b.pin.x.toFixed(4)}°, ${b.pin.y.toFixed(4)}°`
+        next.push({ bookmark: b, number: idx + 1, x: pt.x, y: pt.y, meta })
+      })
+      setPlacedPins(next)
+    }
+    paintPinsRef.current = paintPins
+    map.on('move zoom viewreset resize', paintPins)
 
+    const observer = new ResizeObserver(() => {
+      if (!element.clientWidth || !element.clientHeight) return
+      map.invalidateSize()
+      if (map.getZoom() == null) fit.current?.()
+      paintPins()
+    })
+    observer.observe(element)
+
+    if (positions.length > 1) {
+      L.polyline(positions, { color: '#1469c7', weight: 4, opacity: .85, interactive: false }).addTo(map)
+    }
+    const vehicle = L.circleMarker(positions[0], {
+      className: 'geo-vehicle', radius: 11, weight: 4, color: '#7429cf', fill: false, interactive: false,
+    })
+    // Use the fix index, not the timestamp: log clocks can repeat, reset or be absent.
+    function selectPoint(next: number) {
+      const point = points[next]
+      map.closePopup()
+      vehicle.setLatLng(point.position)
+      if (!map.getBounds().contains(point.position)) map.panTo(point.position, { animate: false })
+      setIndex(next)
+      emitCursor.current(point.time)
+    }
+    seek.current = selectPoint
+
+    let low = Infinity, high = -Infinity
+    for (const { alt } of points) {
+      if (alt != null) { low = Math.min(low, alt); high = Math.max(high, alt) }
+    }
+    points.forEach(({ position, lon, alt, time, line, row }, index) => {
+      const start = index === 0, end = index === points.length - 1
+      const ratio = alt != null && high > low ? (alt - low) / (high - low) : .5
+      const fillColor = start ? '#23bc7d' : end ? '#ff674c' : `hsl(${215 - 45 * ratio}, 85%, 53%)`
+      L.circleMarker(position, {
+        radius: start || end ? 7 : 4, color: '#132d47', weight: 1.5, fillColor, fillOpacity: 1,
+      }).on('mouseover', () => emitCursor.current(time)).on('mouseout', () => emitCursor.current(null)).on('click', () => {
+        setPlaying(false)
+        selectPoint(index)
+        const ctrl = pinCtrlRef.current
+        if (ctrl?.enabled && !ctrl.readOnly) {
+          const pt = map.latLngToContainerPoint(position)
+          const recordId = Number(row['@id'])
+          const summary = formatPinAnchor(
+            { window_id: '', plot: 'map', series: 'Route', row_id: Number.isFinite(recordId) ? recordId : null, x: position.lat, y: lon },
+            time, line, false,
+          )
+          setDraft({
+            mode: 'create', x: pt.x, y: pt.y, summary, initialNote: '',
+            target: {
+              series: 'Route', row_id: Number.isFinite(recordId) ? recordId : null,
+              line_no: line, time_val: time, x: position.lat, y: lon, summary,
+            },
+          })
+          return
+        }
+        const content = document.createElement('div')
+        content.className = 'geo-popup'
+        const title = document.createElement('strong')
+        title.textContent = start ? 'Start' : end ? 'End' : 'GNSS point'
+        content.append(title, `\nLatitude: ${position.lat.toFixed(7)}\nLongitude: ${lon.toFixed(7)}`)
+        if (alt != null) content.append(`\nAltitude: ${alt}`)
+        if (time != null) content.append(`\nTime: ${seconds(time)}`)
+        if (epochs) content.append(`\n${telemetry(row).replaceAll(' · ', '\n')}`)
+        if (line != null) {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.className = 'btn btn-xs btn-primary'
+          button.textContent = 'Bookmark'
+          button.onclick = () => bookmark.current(time, line)
+          content.append(`\n${label}: ${line}\n`, button)
+        }
+        map.openPopup(content, position, { offset: [0, -6] })
+        setPopup(content)
+      }).addTo(map)
+    })
+
+    vehicle.addTo(map)
+    const ring = L.circleMarker(positions[0], { radius: 10, fill: false, color: '#175ca4', interactive: false })
+    highlight.current = time => {
+      let nearest: L.LatLng | undefined, distance = Infinity
+      if (time != null) for (const point of points) {
+        if (point.time == null || point.time > time + 1e-9) continue
+        const delta = Math.max(0, time - point.time)
+        if (delta < distance) { nearest = point.position; distance = delta }
+      }
+      if (nearest) ring.setLatLng(nearest).addTo(map)
+      else ring.remove()
+    }
     return () => {
-      map.remove();
-      mapRef.current = null;
-      layerRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    const map = mapRef.current;
-    const layer = layerRef.current;
-    if (!map || !layer) return;
-
-    layer.clearLayers();
-    if (points.length === 0) return;
-
-    const coordinates = points.map(point => [point.lat, point.lon] as L.LatLngExpression);
-
-    if (coordinates.length > 1) {
-      L.polyline(coordinates, {
-        color: '#29a5e0',
-        weight: 4,
-        opacity: 0.9,
-        lineJoin: 'round',
-      }).addTo(layer);
+      observer.disconnect()
+      fit.current = undefined
+      seek.current = undefined
+      highlight.current = undefined
+      paintPinsRef.current = undefined
+      map.remove()
     }
+  }, [points, epochs, label])
+  useLayoutEffect(() => { paintPinsRef.current?.() }, [mapPins])
+  useLayoutEffect(() => { if (!pinController?.enabled) setDraft(d => (d?.mode === 'create' ? null : d)) }, [pinController?.enabled])
+  useLayoutEffect(() => {
+    highlight.current?.(playing || current?.time === cursor ? null : cursor)
+  }, [cursor, current, playing])
 
-    const altitudeValues = points
-      .map(point => point.altitude)
-      .filter((value): value is number => value !== null && Number.isFinite(value));
-    const minAltitude = altitudeValues.length ? Math.min(...altitudeValues) : 0;
-    const maxAltitude = altitudeValues.length ? Math.max(...altitudeValues) : 0;
+  if (!points.length) return <div className="plot-empty" role="status">
+    {rows.length ? 'No valid coordinates. Check that latitude and longitude are in degrees.'
+      : 'No samples to plot. Check the source and filters.'}
+  </div>
 
-    points.forEach((point, index) => {
-      const ratio = maxAltitude > minAltitude && point.altitude !== null
-        ? (point.altitude - minAltitude) / (maxAltitude - minAltitude)
-        : 0.5;
-      const color = index === 0 ? '#35c98a' : index === points.length - 1 ? '#ff765e' : `hsl(${205 - ratio * 35}, 78%, 54%)`;
-      const timestamp = point.timestamp === null ? '' : `<div><b>Time:</b> ${escapeHtml(point.timestamp)}</div>`;
-      const altitude = point.altitude === null ? '' : `<div><b>Altitude:</b> ${point.altitude.toFixed(2)}</div>`;
-      const popup = `<div class="geo-popup"><b>${index === 0 ? 'Start' : index === points.length - 1 ? 'End' : 'GNSS point'}</b>${timestamp}${altitude}<div><b>Latitude:</b> ${point.lat.toFixed(7)}</div><div><b>Longitude:</b> ${point.lon.toFixed(7)}</div><div><b>Source line:</b> ${point.line_no}</div></div>`;
-      L.circleMarker([point.lat, point.lon], {
-        radius: index === 0 || index === points.length - 1 ? 7 : 4,
-        color: '#10202b',
-        weight: 1.5,
-        fillColor: color,
-        fillOpacity: 0.95,
-      }).bindPopup(popup).addTo(layer);
-    });
+  const details = [current.time != null && seconds(current.time),
+    `${current.position.lat.toFixed(7)}°, ${current.lon.toFixed(7)}°`,
+    current.alt != null && `Altitude: ${current.alt}`, current.line != null && `${label} ${current.line}`,
+  ].filter(Boolean).join(' · ')
 
-    if (coordinates.length === 1) {
-      map.setView(coordinates[0], 16);
-    } else {
-      map.fitBounds(L.latLngBounds(coordinates), { padding: [28, 28], maxZoom: 17 });
-    }
-    window.requestAnimationFrame(() => map.invalidateSize());
-  }, [points]);
-
-  return <div className="geo-map" ref={elementRef} aria-label="Interactive GNSS trajectory map" />;
+  const measurements = epochs && telemetry(current.row)
+  const copy = <CopyLogs unit={unit} key={current.recordId} read={() => api.getLogText(profileId, [current.recordId])} />
+  return <div className="trace-plot" onKeyDown={copyShortcut}>
+    {popup && createPortal(copy, popup)}
+    <div className="plot-tools">
+      <span title={details}>{details}</span>
+      {copy}
+      <button type="button" title="Fit route" aria-label="Fit route" onClick={() => fit.current?.()}>
+        <RotateCcw size={14} /> Fit route
+      </button>
+    </div>
+    {measurements && <div className="plot-tools"><span title={measurements}>{measurements}</span></div>}
+    <div className="plot-stage geo-stage" data-plot-key="map">
+      <div ref={host} className={`geo-map${pinController?.enabled && !pinController.readOnly ? ' pin-active' : ''}`} aria-label="Interactive OpenStreetMap trajectory" />
+      {tileError && <div className="geo-error" role="status">Street tiles unavailable. Check access to tile.openstreetmap.org.</div>}
+      {pinController && (
+        <PinOverlay
+          pins={placedPins}
+          width={stageSize[0]}
+          height={stageSize[1]}
+          readOnly={pinController.readOnly}
+          draft={draft}
+          onSelectPin={placed => setDraft({
+            mode: 'edit', x: placed.x, y: placed.y, bookmarkId: placed.bookmark.id,
+            summary: formatPinAnchor(placed.bookmark.pin!, placed.bookmark.time_val, placed.bookmark.line_no, false),
+            initialNote: placed.bookmark.note,
+          })}
+          onSaveDraft={async note => {
+            if (!draft) return
+            if (draft.mode === 'create' && draft.target) await pinController.onCreate('map', draft.target, note)
+            else if (draft.mode === 'edit' && draft.bookmarkId) await pinController.onEdit(draft.bookmarkId, note)
+          }}
+          onDeleteDraft={id => pinController.onDelete(id)}
+          onCloseDraft={() => setDraft(null)}
+        />
+      )}
+    </div>
+    <RoutePlayback index={index} last={last} details={details} playing={playing} setPlaying={setPlaying}
+      onSeek={next => seek.current?.(next)} />
+  </div>
 }

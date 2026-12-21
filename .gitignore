@@ -1,7 +1,16 @@
+# Runtime data
 data/
-__pycache__/
-*.pyc
+
+# Python
 .venv/
-node_modules/
-dist/
+__pycache__/
+backend/__pycache__/
+test/__pycache__/
+*.pyc
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Local environment
 .env
