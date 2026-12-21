@@ -1,0 +1,54 @@
+.report-menu {
+  position: fixed;
+  z-index: 1100; /* Above Leaflet's controls. */
+  width: 180px;
+  padding: 4px;
+  background: var(--panel-elev);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: var(--shadow);
+}
+.report-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.report-item:hover, .report-item:focus-visible, .report-item[aria-expanded='true'] { background: var(--accent-soft); }
+.report-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.report-item[aria-disabled='true'] { opacity: .45; cursor: not-allowed; }
+.report-item[aria-busy='true'] { opacity: 1; cursor: progress; }
+.report-item small { margin-left: auto; color: var(--muted); }
+.report-more { margin-left: auto; }
+.report-sub { position: relative; }
+.report-submenu { position: absolute; top: -5px; left: calc(100% + 3px); }
+.report-submenu.flip { left: auto; right: calc(100% + 3px); }
+/* No room beside the menu on a phone: nest the choices inside it. */
+@media (max-width: 480px) {
+  .report-submenu, .report-submenu.flip { position: static; width: auto; padding: 0 0 0 16px; border: 0; box-shadow: none; }
+}
+
+.spin { animation: share-spin 1s linear infinite; }
+@keyframes share-spin { to { transform: rotate(360deg); } }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.share-dialog { padding: 0; color: var(--text); }
+.share-dialog:not([open]) { display: none; }
+.share-dialog::backdrop { background: rgba(5, 10, 18, 0.65); }
+.share-form label { display: block; }
+.share-form label > span { display: block; margin-bottom: 3px; color: var(--muted); font-size: 11px; }
+.share-form .input, .share-form .select { width: 100%; }
+.share-form textarea.input { height: auto; padding: 6px 8px; resize: vertical; }
+.share-form .input[aria-invalid='true'] { border-color: var(--danger); }
+.share-form p { margin: 0; }
+.share-hint { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.share-error { color: var(--danger); overflow-wrap: anywhere; }
+.share-actions { display: flex; justify-content: flex-end; gap: 6px; }

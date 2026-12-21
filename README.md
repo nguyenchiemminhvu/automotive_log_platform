@@ -1,211 +1,218 @@
-# Automotive Log Workbench
+# Tracebay
 
-A self-hosted full-stack reference implementation for uploading, indexing, filtering, extracting, and visualizing automotive logs. It supports DLT, PCAP/PCAPNG (using Scapy), CSV, and plain text; regex profiles with named and numbered groups; chunked uploads; persistent workspaces; server-side paging/sorting; and exports.
+Tracebay is a browser-based workspace for exploring automotive logs and other structured telemetry. Upload a file, describe the records you want with guided filters or regular expressions, extract fields, and inspect the results in tables, charts, or statistical reports.
 
-> **Maturity and protocol note:** This is an engineering MVP/reference implementation, not a certified replacement for CANoe, CANalyzer, Wireshark, or an OEM trace platform. The code includes a streaming ingestion path and basic DLT/SOME-IP parsing. It is not yet production-hardened for untrusted multi-tenant use. Read [known limitations](#known-limitations) before deploying against proprietary or safety-critical traces.
+The project is deliberately format-oriented rather than tied to one domain: the same filtering, field extraction, comparison, and visualization workflow can be used with many kinds of text and structured data.
 
-## Run with Docker
+## What it does
 
-Requirements: Docker Engine and Docker Compose v2.
+- Uploads and indexes text logs, CSV/TSV, DLT, PCAP/PCAPNG, UBX, and NMEA files.
+- Detects common time fields and extracts numeric, text, timestamp, hexadecimal, and binary payload values.
+- Filters with guided text criteria, typed field conditions, auto-detected field candidates, or Python-style regular expressions.
+- Decodes GNSS positioning epochs and selected UBX/NMEA message observations into selectable columns.
+- Decodes SOME/IP traffic in PCAP files. Payload layouts can be imported from AUTOSAR ARXML, Wireshark SOME/IP definition folders, or CSV offset tables.
+- Displays extracted data in a virtualized, sortable table and exports profile rows as CSV or JSON.
+- Plots line, area, step, bar, scatter, histogram, density, box, heatmap, pie, and event timeline views. GNSS data can also be shown on a 2D map or 3D route.
+- Provides statistics, timing/jitter checks, and fixed-memory data sketches.
+- Compares profiles across sessions, synchronizes time cursors between windows, and saves bookmarks and chart notes.
+- Saves workspace layouts and reusable patterns. Generates a downloadable HTML report from the active analysis windows, which can also be sent by email or to Microsoft Teams.
+- Asks an LLM of your choice to analyze the active windows (**AI Insight**) and exports the findings as an HTML report.
+- Shows a live count of the people who have the app open, next to the theme toggle. Each browser counts once, however many tabs it has open. A closed tab is removed within seconds; a crashed or disconnected one after about 75 seconds.
 
-```bash
-docker compose up --build
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser[React + TypeScript workspace<br/>Vite, ECharts, Leaflet] -->|JSON API and chunked uploads| API[FastAPI service]
+    API --> Jobs[Background indexing and extraction jobs]
+    API --> SQLite[(SQLite database)]
+    Jobs --> Sources[(Uploaded source files)]
+    Jobs --> SQLite
+    Browser -->|Production static assets| Nginx[Nginx]
+    Nginx -->|/api and /docs| API
+    Nginx --> Browser
 ```
 
-Open **http://localhost:8080**. API health: `http://localhost:8080/api/health`; Swagger: `http://localhost:8080/docs`. Files and SQLite data persist under `./data`.
+The frontend is a single-page application in `frontend/`. Its main workspace manages sessions and analysis windows; components handle matching, GNSS controls, tables, charts, comparisons, and SOME/IP layout selection. Vite proxies `/api` to the local backend during development. In the Compose deployment, Nginx serves the built frontend and proxies API requests to FastAPI.
+
+The backend is in `backend/`. Parsers turn each supported source into index records, and background jobs report progress and can be cancelled. Session metadata, indexed records, extracted profile rows, layouts, bookmarks, jobs, shares, and audit entries are stored in SQLite. Uploaded originals and temporary analysis files are stored below `DATA_DIR`. Sorting and analysis use disk-backed SQLite or external merge sort paths where appropriate, so large datasets do not need to be held entirely in browser memory. AI Insight is a self-contained module in `backend/ai/` and `frontend/src/ai/`, and report delivery is one in `backend/delivery/` and `frontend/src/share/`.
+
+## Supported inputs
+
+| Format | Typical extensions | Notes |
+| --- | --- | --- |
+| Text | `.log`, `.txt`, `.out` | One record per line; filter and capture fields with guided rules or regex. |
+| CSV / TSV | `.csv`, `.tsv` | Delimited rows become records; recognized time columns are normalized to seconds. |
+| DLT | `.dlt` | Decodes DLT records and available typed arguments. |
+| PCAP / PCAPNG | `.pcap`, `.pcapng`, `.cap` | Extracts packet metadata and decodes supported SOME/IP messages from captured traffic. |
+| UBX | `.ubx` | Decodes positioning epochs and supported receiver messages, including NAV, RXM, MON, MGA, CFG, and ESF families. |
+| NMEA | `.nmea` | Combines supported receiver sentences into positioning epochs and message samples. The `.nmea` extension is required. |
+
+The upload format can be selected or overridden in the Files drawer. For GNSS files, a window can analyze positioning epochs or choose an indexed message type and its sample fields.
+
+## Use the workspace
+
+![Tracebay workspace showing an NMEA route on a map, a 3D route, and signal charts](demo/sample_nmea_analysis.png)
+
+1. Create a session or open one from the session picker. Sessions keep uploaded files, extracted profiles, layout, notes, and bookmarks together.
+2. Open **Files** in the left rail and upload one or more files. Indexing runs as a background job; the file becomes available to analysis windows when it is ready.
+3. Add an analysis window and choose its source file. Use the guided matcher to add text criteria and fields, or switch to Regex for direct pattern editing. For PCAP/SOME/IP data, import a payload layout when decoded payload fields are needed.
+4. Select **Extract**. The resulting profile is saved in the session and can be revisited from the same window.
+5. Switch between **Table**, **Chart**, **Stats**, **Jitter**, and **Sketch**. Select chart axes and fields in Chart view; for GNSS coordinates, choose a 2D map or 3D route.
+6. Add windows and choose a single, split, grid, or floating layout. Use **Compare** for profiles in the current or another session, and **Report > Download** to save an HTML snapshot of configured windows (see [Sending reports](#sending-reports) to email it or post it to Teams). If the session has a saved AI Insight result, the report ends with your issue description, the model's answer and any follow-up questions and answers, without its reasoning.
+
+The left rail also opens built-in templates and saved patterns, bookmarks and notes, the audit trail, and session settings. Session settings include sharing links and workspace configuration import/export. A configuration export contains the layout and patterns; uploaded files and extracted results remain in their sessions.
+
+The 2D route view loads map tiles from OpenStreetMap, so the browser needs access to its tile service to show the street map. The 3D route view uses the extracted coordinates directly.
+
+## Sending reports
+
+The **Report** menu can download the report or send it: **Send via… > Email** or **Teams**. The browser builds the same HTML report as **Download** and uploads it; the server answers `202 Accepted`, sends it in the background and records the result in the session audit trail. View-only share links can download but not send.
+
+Nothing is enabled until an administrator configures it. Environment variables go in the API's environment (with Docker Compose, a `.env` file next to `docker-compose.yml`).
+
+### Microsoft 365 (Graph)
+
+Each user signs in with their own corporate account in a pop-up, so mail and Teams messages come from that person. The server keeps no client secret and does not store tokens.
+
+1. In Microsoft Entra ID, register a single-tenant app. Add a **Single-page application** platform with the redirect URI `https://<your-host>/redirect.html` (for development, `http://localhost:5173/redirect.html`). Browsers only allow sign-in over HTTPS or on `localhost`.
+2. Add these Microsoft Graph **delegated** permissions, and grant admin consent if your tenant requires it:
+   - Email: `Mail.Send`, `Mail.ReadWrite` (needed for reports of 3 MB or more)
+   - Teams channels: `ChannelMessage.Send`, `Files.ReadWrite.All`
+   - Teams chats: `ChatMessage.Send`, `Chat.ReadBasic`, `Files.ReadWrite`, `User.Read`
+3. Set `GRAPH_TENANT_ID` and `GRAPH_CLIENT_ID`.
+
+A report posted to a channel is uploaded to that channel's files. A report posted to a chat is uploaded to the sender's OneDrive (`Microsoft Teams Chat Files`) and shared with the chat members.
+
+### SMTP
+
+Set `SMTP_HOST` and `SMTP_FROM` (plus `SMTP_USER` and `SMTP_PASSWORD` if the server needs them). Users can choose it in the email dialog, and it is the only email option when Graph is not configured. Because this mail is sent by the platform on anyone's behalf, recipients are limited to the domain of `SMTP_FROM` unless `EMAIL_ALLOWED_DOMAINS` says otherwise.
+
+### Teams destinations
+
+List the channels, chats and webhooks people may post to in `data/teams_destinations.json`. Changes apply without a restart.
+
+```json
+[
+  {"name": "Issue triage", "type": "channel", "team_id": "<group id>", "channel_id": "19:...@thread.tacv2"},
+  {"name": "Release chat", "type": "chat", "chat_id": "19:...@thread.v2"},
+  {"name": "CI alerts", "type": "webhook", "webhook_url": "https://..."}
+]
+```
+
+The IDs are in the channel's or chat's **Copy link** address (the team ID is the `groupId` parameter). `channel` and `chat` entries need Graph. A `webhook` entry is the lighter option: create a webhook with the Teams **Workflows** app ("When a Teams webhook request is received") and set `PUBLIC_BASE_URL` to the address Teams users use to reach this platform. It cannot attach a file, so it posts a card with a download link that expires after `REPORT_LINK_DAYS`. Anyone who has the link can download that report, and the webhook URL is a secret, so protect the file.
+
+There is no per-user rate limit on sending. As with the rest of the API, put a network-facing deployment behind authentication.
+
+## AI Insight
+
+**AI Insight**, next to **Report** in the top bar, sends the current analysis windows to an OpenAI-compatible chat completions server (vLLM, LM Studio, Ollama and similar).
+
+1. On first use, enter the endpoint (`host:port` or a full URL), model ID and, if required, an API key. **Test & list models** checks the connection. Clear **Model accepts images** for text-only models.
+2. Choose the windows and what to attach: screenshots, a data summary computed on the server from every matching row, and pinned notes. Describe the issue in Markdown.
+3. Attach local supporting files when the model needs reference material: Markdown, Word (`.docx`), PDF, plain text or HTML. Text and embedded images from Word and PDF files (for example screenshots and scanned pages) are extracted on the server and appended to the request as clearly labelled reference documents. Up to 8 files of 20 MB each can be attached; long documents are truncated to their first 30,000 characters and up to 4 images per file are extracted. Attached images are sent only when the model accepts images and the images option is enabled, with at most 12 attached images per request. The UI previews extracted text and images before sending. Legacy `.doc` and password-protected PDFs are not supported.
+4. Links in the description can be fetched as extra context, with a bearer token, user and password, custom header or session cookie per site. Form-based web logins are not automated; copy the session cookie from your browser instead.
+5. Select **Analyze**. The answer has a comment per window and an overall summary. Copy the response or reasoning, or download the **AI Insight Report**.
+6. Ask follow-up questions under the answer. Each request replays the saved description, window data, screenshots, linked pages and earlier turns, but not the text or images of attached files. The whole conversation is included in the reports, and running **Analyze** again starts a new one.
+
+Endpoints are shared by everyone using the server. API keys stay in each user's browser (or only in the open tab), are sent with each request and are not stored on the server. A saved key is not used if someone changes the endpoint's address. Link credentials are never saved.
+
+Each session keeps one result and its follow-up conversation, including its screenshots, which anyone who can open the session can read. A newer request replaces it once it succeeds; a failed or stopped request leaves it unchanged. View-only share links can read the result but cannot run an analysis or ask follow-ups.
+
+Log content, text and images extracted from attached files, and text from linked pages leave the platform for the endpoint you choose. Use an endpoint that is approved for that data. Extracted attachment text and images are not stored in the platform database or reports; only attachment names and metadata are saved with the result. Text from linked pages and the data summaries are stored with the result so follow-ups can use them. Linked page text is not returned to browsers with the saved result, although the model's answers may quote it.
+
+### Rendering JavaScript pages
+
+Linked pages are fetched with plain HTTP(S) requests by default. To enable **Render JavaScript pages**, install [crawl4ai](https://github.com/unclecode/crawl4ai) and its browser:
+
+```sh
+python -m pip install -r requirements-ai.txt
+python -m playwright install chromium
+```
+
+Docker Compose images include both by default, which makes the build slower and the `api` image larger. To leave them out, build with `INSTALL_CRAWL4AI=0`, for example `INSTALL_CRAWL4AI=0 docker compose up --build -d` (PowerShell: `$env:INSTALL_CRAWL4AI=0; docker compose up --build -d`).
+
+### Network access
+
+The API server makes these outbound requests, so `localhost` in an endpoint or link means the server, not your computer. Intranet addresses are allowed. Loopback, link-local and cloud metadata addresses are blocked; set `AI_ALLOW_LOOPBACK=1` if the model runs on the same machine as the API during local development. Set `AI_ALLOWED_HOSTS` to restrict requests to named hosts. Host names are checked before connecting, which does not defeat DNS rebinding, so keep network-level egress rules where that matters.
 
 ## Run locally
 
-Backend (Python 3.11+):
+You need Python 3.12 or newer and Node.js 22 or newer.
 
-```bash
-cd backend
+Create and activate a virtual environment, then install the backend requirements:
+
+```powershell
 python -m venv .venv
-# Windows: .venv\Scripts\Activate.ps1
-# Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-Frontend (Node 20+):
+On macOS or Linux, activate it with `source .venv/bin/activate` instead. Start the backend from the repository root:
 
-```bash
+```sh
+python -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, start the frontend:
+
+```sh
 cd frontend
 npm install
 npm run dev
 ```
 
-The Vite dev server runs at `http://localhost:5173` and calls `/api` by default; set `VITE_API_BASE=http://localhost:8000/api` when developing without the reverse proxy.
+Open the Vite URL printed in the terminal (normally `http://localhost:5173`). The Vite proxy forwards `/api` calls to `http://127.0.0.1:8000`. The backend API documentation is available at `http://127.0.0.1:8000/docs`.
 
-## User workflow
+To create production frontend assets without Docker, run `npm run build` in `frontend/`. FastAPI serves `frontend/dist` when it exists. For a separate frontend host, set `VITE_API_BASE` at frontend build time to the API base URL and configure the backend `CORS_ORIGINS` accordingly.
 
-1. Create a session, then upload one or more files from the left panel. Uploads are split into 8 MiB chunks. Use **Rename** to change the session name, or **Delete session** to permanently remove a workspace and its data; deletion asks for confirmation first.
-2. Wait for indexing to finish (`ready`). DLT, PCAP/PCAPNG, CSV and text formats are detected by magic bytes / extension when upload format is `AUTO`; a format can also be forced through the API completion form field. The upload panel shows live byte progress and uses B/KB/MB/GB units so small files are not displayed as `0.0 MB`.
-3. In an analysis panel, open **Filter & extraction** to configure Guided Matching or Advanced Regex. Guided Matching criteria and extraction fields are independent; the builder compiles to the same backend regex used for preview and indexing. Click **Preview** to inspect a bounded sample, then **Apply & index** to build a persistent extracted profile.
-4. Select columns and a chart type. The **Time axis** selector is shown only for time-series/area charts; it is not needed for tables or maps. For a map, choose the **Latitude** and **Longitude** extracted fields (common names such as `lat`/`LAT` and `lon`/`LON` are auto-detected), and optionally choose an altitude field. The GNSS map loads valid coordinate points in timestamp order, displays a trajectory with start/end markers, and supports pan, zoom, and point popups.
-5. Add independent analysis panels to compare different filters and log sources in one session. The default **Auto** layout chooses a responsive grid based on available screen width; use **1**, **2**, or **3** to force a column count. Filter builders start collapsed so visualizations remain prominent. Drag the grip at the left of a panel title to reorder panels, or drag the bottom-right edge of a panel to adjust its height. Use **Save layout** to persist panel configuration and the selected grid mode.
-6. Export a profile as CSV or JSON.
+## Deploy with Docker Compose
 
+From the repository root:
 
-### Comparison workspace
-
-The workspace is optimized for side-by-side trace comparison. **Auto** is the recommended default: it uses two columns on typical laptop/desktop widths and can use three on wide monitors. Choose **1**, **2**, or **3** in the Layout control to override the automatic choice. Below tablet width, the interface returns to one column for readability.
-
-Each analysis card keeps its own source-file selection, filter configuration, extracted fields, sort order, and visualization. The **Filter & extraction** disclosure is collapsed by default; open it only when changing criteria or regex. Use the grip beside the panel number to drag a card to a new position. Drag a card's bottom-right resize handle to change its height. Save layout to persist the panel order, panel configurations, and selected grid mode.
-
-### Useful regex examples
-
-GNSS trajectory:
-
-```regex
-(?P<timestamp>\d+).*?\[GNSS\].*?lat:\s*(?P<lat>[-+]?\d+(?:\.\d+)?).*?lon:\s*(?P<lon>[-+]?\d+(?:\.\d+)?)
+```sh
+docker compose up --build -d
 ```
 
-Height over time:
+Open `http://localhost:8888`. The `web` container serves the static app with Nginx and proxies `/api/` to the `api` container. The bind mount `./data:/data` persists the SQLite database and uploaded originals across container restarts.
 
-```regex
-(?P<timestamp>\d+).*?\[GNSS\].*?hMSL:\s*(?P<height>[-+]?\d+(?:\.\d+)?)\s*\(m\)
+Useful operations:
+
+```sh
+docker compose logs -f api web
+docker compose down
 ```
 
-Presence-only event:
+Back up the `data/` directory to preserve sessions and source files. Sessions inactive for the configured retention period are removed automatically; the default is 14 days and the minimum supported value is also 14 days.
 
-```regex
-GNSS shutdown
-```
+### Backend settings
 
-For matches without capture groups the extractor creates `event=1`. Numeric comma-separated lists are converted to numeric arrays, e.g. `cpu_of_threads:\s*(?P<cpu>[0-9.,\s]+)`.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DATA_DIR` | `./data` (container: `/data`) | Root directory for the database, uploads, and temporary files. |
+| `DB_PATH` | `${DATA_DIR}/platform.sqlite3` | SQLite database location. |
+| `RETENTION_DAYS` | `14` | Remove sessions after this many inactive days; values are clamped to at least 14. |
+| `CORS_ORIGINS` | Local development origins | Comma-separated browser origins allowed by the API. Compose sets this to the local port 8888 origins. |
+| `UPLOAD_CHUNK_SIZE` | `4194304` (4 MiB) | Chunk size used by the browser uploader. |
+| `MAX_FILE_BYTES` | `107374182400` (100 GiB) | Maximum declared size accepted by the chunked upload start endpoint. |
+| `MAX_LINE_BYTES` | `1048576` (1 MiB) | Maximum input line or logical CSV row size. |
+| `BATCH_SIZE` | `2000` | Database batch size for indexing and extraction. |
+| `SORT_CHUNK_SIZE` | `25000` | Rows per in-memory run for external merge sorting. |
+| `AI_ALLOWED_HOSTS` | empty (any non-blocked host) | Comma-separated hosts, such as `10.0.0.5,*.corp.example`, that AI Insight may contact for models and linked pages. |
+| `AI_ALLOW_LOOPBACK` | off | Set to `1` to let AI Insight contact services on the API server itself. |
+| `GRAPH_TENANT_ID`, `GRAPH_CLIENT_ID` | empty | Entra ID app used to send reports through Microsoft Graph. |
+| `SMTP_HOST`, `SMTP_FROM` | empty | Mail server and sender address; both are needed to send reports by SMTP. |
+| `SMTP_PORT`, `SMTP_SECURITY` | `587`, `starttls` | `SMTP_SECURITY` is `starttls`, `ssl` or `none`. |
+| `SMTP_USER`, `SMTP_PASSWORD` | empty | SMTP login, if the server requires one. |
+| `EMAIL_ALLOWED_DOMAINS` | see above | Comma-separated recipient domains. When empty, SMTP allows only the sender's domain and Graph allows any. `*` allows any for both. |
+| `TEAMS_DESTINATIONS_FILE` | `${DATA_DIR}/teams_destinations.json` | Channels, chats and webhooks offered in the Teams dialog. |
+| `PUBLIC_BASE_URL` | empty | Address used in webhook download links; required for webhook destinations. |
+| `REPORT_LINK_DAYS` | `7` | How long a webhook download link works. |
 
-Raw-text timestamps are **not inferred**. Capture a timestamp using regex and select that field as the time axis. Avoid greedy `.*(\d+)` captures when you intend to capture the complete leading timestamp; use a named capture such as `(?P<timestamp>\d+).*?`.
+The live visitor count is held in the API process's memory, so it assumes a single Uvicorn worker (the default here) and starts over when the API restarts.
 
-## Architecture
-
-- **API:** FastAPI, SQLite, local filesystem storage.
-- **Ingestion:** chunked upload endpoint appends validated byte ranges to a temporary file, then a background task streams records in batches into SQLite.
-- **Out-of-core query path:** SQLite indexes extracted rows and performs server-side `ORDER BY` and paging. `PRAGMA temp_store=FILE` and bounded page cache permit SQLite temp sorting to spill to disk. This is not a custom external k-way merge implementation.
-- **Regex:** Python `re`, named groups retain their names; numbered groups are also available as `group_1`, `group_2`, etc. When no capture group exists, a successful match becomes a binary event.
-- **UI:** React/TypeScript analysis cards in a responsive 1–3-column comparison grid. Each card has an independent source, matcher, selected fields, sort configuration, and Recharts/Leaflet visualization. Guided Matching and Advanced Regex live in a compact expandable filter drawer; grid mode is saved with the session layout. Cards can be reordered by their grip handle and vertically resized from the bottom-right edge. The map endpoint filters invalid coordinates and samples large trajectories in SQLite cursor batches.
-- **Retention:** hourly cleanup removes sessions inactive for more than `RETENTION_DAYS` (default 7) and their associated files.
-
-## API endpoints
-
-| Endpoint | Purpose |
-|---|---|
-| `POST /api/sessions` | Create session |
-| `GET /api/sessions` and `/api/sessions/{id}` | List and restore session |
-| `PATCH /api/sessions/{id}` | Rename, describe, persist layout |
-| `DELETE /api/sessions/{id}` | Permanently delete a session and its uploaded files (requires confirmation in the UI) |
-| `POST /api/sessions/{id}/uploads/start` | Begin chunked upload |
-| `PUT /api/uploads/{id}/chunk?offset=N` | Append upload bytes |
-| `POST /api/uploads/{id}/complete` | Finalize and schedule indexing |
-| `POST /api/matcher/compile` | Return the exact advanced regex generated from Guided Matching criteria, fields, and DLT timestamp selection |
-| `POST /api/sessions/{id}/profiles/preview` | Preview advanced regex or structured guided criteria/field rules |
-| `POST /api/sessions/{id}/profiles` | Create extracted profile |
-| `GET /api/profiles/{id}` | Poll profile status/fields |
-| `GET /api/profiles/{id}/records` | Page and sort extracted rows |
-| `GET /api/profiles/{id}/geo?lat_field=lat&lon_field=lon` | Stream/sample valid GNSS coordinates for the map |
-| `GET /api/profiles/{id}/export?format=csv\|json` | Stream export |
-| `POST /api/sessions/{id}/patterns` | Save reusable advanced regex or structured guided pattern |
-| `POST /api/sessions/{id}/bookmarks` | Add annotation |
-| `POST /api/sessions/{id}/shares?permission=view` | Create view token API primitive |
-
-## Tests
-
-```bash
-cd backend
-PYTHONPATH=. python -m unittest discover -s tests -v
-```
-
-## Configuration
-
-| Variable | Default | Meaning |
-|---|---:|---|
-| `DATA_DIR` | `./data` | Uploaded file and database directory |
-| `DB_PATH` | `${DATA_DIR}/platform.sqlite3` | SQLite database path |
-| `RETENTION_DAYS` | `7` | Inactivity retention |
-| `BATCH_SIZE` | `2000` | Ingestion and extraction batch size |
-| `MAX_LINE_BYTES` | `1048576` | Bound for long text records |
-| `MAX_FILE_BYTES` | `107374182400` | Upload maximum (100 GiB) |
-| `CORS_ORIGINS` | local origins | Allowed browser origins |
-
-## Known limitations
-
-- **DLT:** Parses DLT v1 storage and standard headers, extended-header application/context IDs, timestamps, and common verbose scalar/string arguments (including FLOAT/UINT/SINT/BOOL). It exposes decoded arguments as searchable text and structured metadata. Complex arrays/structs, non-verbose schemas, DLT v2, and vendor-specific conventions are not fully implemented.
-- **PCAP/SOME/IP:** Scapy reads PCAP and PCAPNG packets. Complete SOME/IP messages in individual packet payloads are decoded, with a basic SOME/IP-SD entry parser. TCP stream reassembly, all SD option types, IP-fragment reconstruction guarantees, and ECU-specific payload schemas are not implemented.
-- **Maps:** GNSS maps use OpenStreetMap raster tiles and therefore need browser access to `tile.openstreetmap.org`. The backend returns at most 10,000 evenly sampled points for display while counting valid coordinates across the full extracted profile. For offline deployments, configure an approved internal tile server or add a local tile package; do not bulk-download public OSM tiles.
-- **Panels:** Panels are independently configurable and reorderable, but not freely floating/resizable. A shared cursor, full cross-session comparison overlay, and chart brush synchronization are not implemented.
-- **Sharing:** High-entropy view-token API primitives exist, but there is no complete shared-viewer UI, user identity model, collaborative editing, or permission management interface.
-- **Security:** No built-in user authentication or tenant isolation. Put behind SSO/authenticated reverse proxy before network exposure. Python regular expressions can be vulnerable to catastrophic backtracking. Apply quotas, rate limits, antivirus/content checks, encryption at rest, and access controls before production use.
-- **Jobs:** FastAPI background tasks are process-local and do not survive process restarts. Production should use a durable queue and worker service.
-- **Sorting:** SQLite's disk-backed sort is used; the implementation does not provide its own explicit chunk-sort/k-way merge engine.
-
-## Security deployment checklist
-
-Do not expose this MVP directly to the public internet. The current API has no user identity or per-session ownership enforcement, so anyone who can reach the API can invoke session deletion; add authentication and per-session authorization before team or public deployment. Also add HTTPS, upload quotas, storage encryption, backups, monitoring, and a durable job queue. Restrict filesystem permissions on `data/`. Validate against representative traces from your ECU/network stack before operational use.
+The current API has no account or login layer. Session sharing uses revocable token links, so place a network-facing deployment behind an authentication or access-control layer that fits your environment. Keep share URLs private.
 
 ## License
 
-No license is assigned. Add the license required by your organization before redistribution.
-
-## Troubleshooting: React TypeScript declarations
-
-The frontend uses React 18.3.1. Its TypeScript declarations are included in
-`frontend/package.json` as development dependencies (`@types/react` and
-`@types/react-dom`). If you have an older copy of this project, update those
-entries, then rebuild the frontend image:
-
-```bash
-docker compose build --no-cache web
-docker compose up -d
-```
-
-
-## DLT GNSS sample handling
-
-DLT v1 files beginning with the storage magic `DLT\x01` are detected automatically even when the upload request initially records the format as `AUTO`. Verbose DLT records are decoded into human-readable record text; for example, an application/context pair such as `GNSS/POS` with `LAT=`, `LON=`, `ALT_M=`, `SPD_MPS=`, and `SATS=` fields can be filtered using the normal regex workflow. The DLT storage timestamp is exposed as an ISO-8601 UTC `timestamp` field. The ECU message timestamp (when present) is retained separately as ticks and seconds since ECU start.
-
-For GNSS logs with labels such as `LAT=` and `LON=`, the default panel regex is case-insensitive and supports both `=` and `:` separators.
-
-## Per-window source log selection
-
-A session can contain multiple uploaded log files, and each analysis window now has its own **Source log file** selector. Choose one indexed (`ready`) file before previewing a regex or applying extraction. The selected file ID is saved with that window's layout, so reopening a session restores each window's source independently. Changing a window's source clears its previous extracted profile and result rows to prevent stale data from appearing under a different log selection.
-
-The frontend sends the selected file as `file_ids: [file_id]` to both the regex preview and profile-creation endpoints. The API verifies that every selected file belongs to the requested session and has completed indexing. Requests for a file from another session return `404`; requests for a file that is still uploading/indexing return `409`. The API still accepts an empty `file_ids` list for backwards compatibility with older clients; the current UI always chooses a single source file per window.
-
-
-## Responsive comparison workspace
-
-Analysis windows use a responsive grid rather than a forced full-width vertical stack. On wide screens, **Auto** displays multiple cards side by side; the Layout control can force one, two, or three columns. At tablet and phone widths, cards return to a single column. The Guided Matching / Advanced Regex builder is collapsed into a **Filter & extraction** disclosure by default so result tables and charts stay prominent. Each card can be vertically resized from its bottom-right edge, and the grip beside its title can be dragged to reorder it. The selected grid mode and panel order are saved with the session layout.
-
-## Guided matching (no regex required)
-
-Each analysis window provides two matching modes:
-
-- **Guided matching** has a multi-row line-criteria builder. Every row has its own operator (`Contains`, `Whole word`, `Does not contain`, `Starts with`, `Ends with`, or `Exact line`) and ordinary text input. Use **Match ALL (AND)** to require every criterion on the same log line, or **Match ANY (OR)** when any one criterion is sufficient. For example, two rows `Contains GNSS` and `Contains FIX` with Match ALL only match lines containing both terms. Select Whole word when `FIX` should not match a substring such as `NOFIX`.
-- **Extract fields** is configured independently from line criteria. Add any number of field rows and set the **Log label** (for example `LAT`), **Output column** (for example `latitude`), and **Value type** (`Number`, `Number list`, or `Text`). Thus users can filter for `GNSS` and `FIX`, then extract `LAT` into `latitude` and `LON` into `longitude` without writing capture groups.
-- The **GNSS AND FIX example** adds two AND criteria. The **GNSS position preset** adds LAT/LON/ALT_M extraction rows. The **CPU list preset** adds a number-list extraction row for `cpu_of_threads`.
-- When no extraction fields are added, each matching line becomes a presence-only `event=1` record. When extraction fields are added, all configured field labels must be present on a matching record.
-- **DLT storage timestamp** appears as a built-in checkbox whenever a DLT file is selected. It extracts the ISO-8601 UTC storage-header timestamp into the `timestamp` output column automatically; it is enabled by default for newly selected DLT files. The field is available to select as a time axis and for sorting. This is the recording/storage timestamp, not the optional ECU-relative message-time counter. For plain text logs, timestamps still need to be extracted from the line using guided field rules or Advanced regex.
-- **Advanced regex** remains available for custom parsing. Existing saved patterns and workspace layouts from earlier Guided Matching versions are migrated when reopened; advanced regex patterns continue to work unchanged.
-
-The UI sends structured criteria, field definitions, and the optional DLT timestamp setting to the backend. The backend validates and compiles them into a Python regular expression, then uses that same expression for preview and out-of-core extraction. A live **Generated advanced regex** section displays the exact expression and flags returned by the backend compiler; **Open in Advanced regex** transfers it into the editable regex tab. This keeps the displayed pattern identical to the pattern actually used by preview and indexing. Users do not need to know or enter `(?P<name>...)` capture syntax. Saved guided patterns store the structured configuration, not just the generated expression. Preview and table results include the original log message alongside extracted fields.
-
-Example guided matcher configuration for the same line to contain both `GNSS` and `FIX`, while mapping `LAT` / `LON` to friendlier result columns:
-
-```json
-{
-  "mode": "guided",
-  "criteria_mode": "all",
-  "case_sensitive": false,
-  "include_dlt_timestamp": true,
-  "criteria": [
-    {"text": "GNSS", "operator": "contains"},
-    {"text": "FIX", "operator": "whole_word"}
-  ],
-  "field_rules": [
-    {"source_label": "LAT", "field_name": "latitude", "value_type": "number"},
-    {"source_label": "LON", "field_name": "longitude", "value_type": "number"}
-  ]
-}
-```
-
-The builder accepts up to 64 criteria and 64 extraction fields per matcher; each criterion or label is limited to 500 characters. Supported operators are `contains`, `whole_word`, `not_contains`, `starts_with`, `ends_with`, and `exact_line`.
+Tracebay is released under the MIT License. See [LICENSE](LICENSE).

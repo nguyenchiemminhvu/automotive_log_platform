@@ -1,0 +1,3 @@
+-r requirements.txt
+# Optional: lets AI Insight render JavaScript pages. Also run `playwright install chromium`.
+crawl4ai==0.9.7

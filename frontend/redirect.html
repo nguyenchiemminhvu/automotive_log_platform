@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Signing in…</title>
+</head>
+<body>
+  <p>Completing Microsoft sign-in…</p>
+  <!-- MSAL redirect bridge: hands the sign-in response back to the app window. -->
+  <script type="module">
+    import { broadcastResponseToMainFrame } from '@azure/msal-browser/redirect-bridge';
+    broadcastResponseToMainFrame().catch((error) => console.error(error));
+  </script>
+</body>
+</html>

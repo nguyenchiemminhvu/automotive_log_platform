@@ -3,19 +3,35 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.backend
+      args:
+        INSTALL_CRAWL4AI: ${INSTALL_CRAWL4AI:-1}
     environment:
       DATA_DIR: /data
-      RETENTION_DAYS: 7
-      CORS_ORIGINS: http://localhost:8080
+      RETENTION_DAYS: 14
+      CORS_ORIGINS: http://localhost:8888,http://127.0.0.1:8888
+      AI_ALLOWED_HOSTS: ${AI_ALLOWED_HOSTS:-}
+      # Report delivery (see README). Put secrets in a .env file, which git ignores.
+      GRAPH_TENANT_ID: ${GRAPH_TENANT_ID:-}
+      GRAPH_CLIENT_ID: ${GRAPH_CLIENT_ID:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-}
+      SMTP_SECURITY: ${SMTP_SECURITY:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      EMAIL_ALLOWED_DOMAINS: ${EMAIL_ALLOWED_DOMAINS:-}
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-}
+      REPORT_LINK_DAYS: ${REPORT_LINK_DAYS:-}
     volumes:
       - ./data:/data
     restart: unless-stopped
+
   web:
     build:
       context: .
       dockerfile: Dockerfile.frontend
     ports:
-      - "8080:80"
+      - "8888:80"
     depends_on:
       - api
     restart: unless-stopped
